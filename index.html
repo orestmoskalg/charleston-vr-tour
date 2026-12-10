@@ -1,0 +1,308 @@
+<!DOCTYPE html>
+<html lang="uk">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>Charleston Residence — 360 тур</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #0d0d0d; overflow: hidden; font-family: system-ui, sans-serif; color: #ddd; }
+  canvas#c { display: block; width: 100vw; height: 100vh; cursor: grab; touch-action: none; }
+  canvas#c.go { cursor: pointer; }
+  #msg { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; font-size: 15px; pointer-events: none; }
+  #top { position: fixed; left: 12px; top: 12px; display: flex; gap: 8px; align-items: center; }
+  #top button { background: rgba(0,0,0,.55); color: #eee; border: 1px solid rgba(255,255,255,.18); border-radius: 6px; padding: 6px 10px; font-size: 13px; cursor: pointer; }
+  #where { background: rgba(0,0,0,.45); padding: 6px 10px; border-radius: 6px; font-size: 13px; }
+  #menu { position: fixed; left: 12px; top: 52px; bottom: 12px; width: 230px; overflow: auto; background: rgba(10,10,10,.82);
+          border-radius: 8px; padding: 8px; display: none; font-size: 13px; }
+  #menu h4 { margin: 10px 4px 4px; font-size: 12px; color: #999; font-weight: 600; text-transform: uppercase; letter-spacing: .04em; }
+  #menu div.i { padding: 5px 8px; border-radius: 5px; cursor: pointer; }
+  #menu div.i:hover { background: rgba(255,255,255,.08); }
+  #menu div.i.cur { background: rgba(80,170,255,.25); }
+  #map { position: fixed; right: 12px; bottom: 12px; background: rgba(0,0,0,.55); border-radius: 8px; cursor: pointer; }
+  @media (pointer: coarse), (max-width: 820px) {
+    #map { width: 150px; height: 150px; right: 8px; bottom: 8px; }
+    #menu { width: auto; right: 12px; font-size: 15px; } #menu div.i { padding: 9px 10px; }
+    #top button { font-size: 15px; padding: 8px 12px; } #help { display: none; }
+  }
+  #help { position: fixed; left: 12px; bottom: 12px; font-size: 12px; background: rgba(0,0,0,.45); padding: 5px 9px; border-radius: 6px; pointer-events: none; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="msg">Завантаження туру…</div>
+<div id="top"><button id="mbtn">☰ Точки</button><span id="where"></span></div>
+<div id="menu"></div>
+<canvas id="map" width="260" height="260"></canvas>
+<div id="help">тягни — дивитись · клік по колу на підлозі — крок · колесо — зум · мапа — перейти</div>
+<script>
+// 360-тур з глибиною: кожна точка — панорама на сфері, вершини якої стоять на виміряній відстані.
+// Усі точки в одній системі координат (метри): x = UE Y, y = UE Z, z = −UE X. Перехід — політ камери між точками.
+const canvas = document.getElementById('c'), msg = document.getElementById('msg');
+if (location.protocol === 'file:') { msg.textContent = 'Відкривай тур через Open_VR_Tour.bat (або з сайту) — напряму з диска Chrome його не завантажить.'; throw 0; }
+const gl = canvas.getContext('webgl2', { antialias: true });
+if (!gl) { msg.textContent = 'WebGL2 недоступний'; throw 0; }
+
+const MOBILE = matchMedia('(pointer: coarse)').matches || Math.min(screen.width, screen.height) < 820;
+let TOUR, DW, DH, NAMES, GW, GH;     // DW×DH — карта глибини; GW×GH — сітка (на телефоні вдвічі рідша)
+const STEP = MOBILE ? 2 : 1;
+const cache = new Map();           // назва → {pos, tex, ready}
+const MAXCACHE = MOBILE ? 4 : 8;
+let opening = null;               // точка, яку саме відкриваємо — її не викидати з кешу
+let cur = null, from = null, t = 1, dur = 1, camFrom = [0,0,0], camTo = [0,0,0], cam = [0,0,0];
+let yaw = 0, pitch = -0.08, fov = 85, hover = null;
+
+// ---------- шейдери
+function prog(vs, fs) {
+  const mk = (ty, s) => { const x = gl.createShader(ty); gl.shaderSource(x, s); gl.compileShader(x);
+    if (!gl.getShaderParameter(x, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(x)); return x; };
+  const p = gl.createProgram(); gl.attachShader(p, mk(gl.VERTEX_SHADER, vs)); gl.attachShader(p, mk(gl.FRAGMENT_SHADER, fs));
+  gl.bindAttribLocation(p, 0, 'pos'); gl.bindAttribLocation(p, 1, 'uv'); gl.linkProgram(p); return p;
+}
+const P1 = prog(`#version 300 es
+layout(location=0) in vec3 pos; layout(location=1) in vec2 uv; uniform mat4 mvp; uniform vec3 off; out vec2 vuv;
+void main(){ vuv = uv; gl_Position = mvp * vec4(pos + off, 1.0); }`,
+`#version 300 es
+precision highp float; in vec2 vuv; uniform sampler2D tex; uniform float alpha; out vec4 o;
+void main(){ o = vec4(texture(tex, vuv).rgb, alpha); }`);
+const P2 = prog(`#version 300 es
+layout(location=0) in vec3 pos; uniform mat4 mvp; uniform vec3 c; uniform float r; out float rr;
+void main(){ rr = length(pos.xz); gl_Position = mvp * vec4(c + vec3(pos.x*r, 0.0, pos.z*r), 1.0); }`,
+`#version 300 es
+precision highp float; in float rr; uniform vec4 col; out vec4 o;
+void main(){ float a = smoothstep(0.62,0.70,rr) * (1.0 - smoothstep(0.92,1.0,rr)) + 0.18*(1.0-smoothstep(0.0,0.62,rr)); o = vec4(col.rgb, col.a*a); }`);
+const U1 = n => gl.getUniformLocation(P1, n), U2 = n => gl.getUniformLocation(P2, n);
+
+// диск для кола на підлозі
+const disc = (() => { const v = [0,0,0]; const N = 48; for (let i = 0; i <= N; i++) { const a = i/N*Math.PI*2; v.push(Math.cos(a),0,Math.sin(a)); }
+  const vao = gl.createVertexArray(); gl.bindVertexArray(vao); const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(v), gl.STATIC_DRAW); gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0,3,gl.FLOAT,false,0,0);
+  return { vao, n: N + 2 }; })();
+
+// ---------- спільна сітка (uv + індекси) для всіх точок
+let uvBuf, idxBuf, idxCount;
+function buildShared() {
+  GW = (DW - 1) / STEP + 1; GH = DH / STEP;
+  const uv = new Float32Array(GW*GH*2), idx = [];
+  for (let j = 0; j < GH; j++) for (let i = 0; i < GW; i++) {
+    const k = j*GW+i; const lon = ((i*STEP+0.5)/(DW-1))*2*Math.PI - Math.PI; const lat = Math.PI/2 - j/(GH-1)*Math.PI;
+    uv[k*2] = lon/(2*Math.PI)+0.5; uv[k*2+1] = 0.5 - lat/Math.PI;
+  }
+  for (let j = 0; j < GH-1; j++) for (let i = 0; i < GW-1; i++) { const a = j*GW+i, b = a+1, c = a+GW, d = c+1; idx.push(a,c,b,b,c,d); }
+  uvBuf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, uvBuf); gl.bufferData(gl.ARRAY_BUFFER, uv, gl.STATIC_DRAW);
+  idxBuf = gl.createBuffer(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, idxBuf); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint32Array(idx), gl.STATIC_DRAW);
+  idxCount = idx.length;
+}
+const h2f = (() => { const t = new Float32Array(65536);
+  for (let h = 0; h < 65536; h++) { const s = h & 0x8000 ? -1 : 1, e = (h >> 10) & 31, m = h & 1023;
+    t[h] = e === 0 ? s*m*Math.pow(2,-24) : e === 31 ? (m ? NaN : s*Infinity) : s*(1+m/1024)*Math.pow(2,e-15); } return t; })();
+
+function vpos(n) { const p = TOUR.nodes[n].pos; return [p[1]/100, p[2]/100, -p[0]/100]; }
+function vfloor(n) { const p = TOUR.nodes[n].pos; return [p[1]/100, TOUR.nodes[n].floor/100 + 0.02, -p[0]/100]; }
+
+function load(n) {
+  if (cache.has(n)) { const e = cache.get(n); e.used = performance.now(); return e.p; }
+  const e = { used: performance.now() };
+  e.p = Promise.all([
+    fetch('depth/' + n + '.f16').then(r => { if (!r.ok) throw new Error(n + ' глибина ' + r.status); return r.arrayBuffer(); }),
+    fetch((MOBILE ? 'pano_m/' : 'pano/') + n + '.jpg').then(r => { if (!r.ok) throw new Error(n + ' панорама ' + r.status); return r.blob(); })
+      .then(b => createImageBitmap(b, { imageOrientation: 'none', colorSpaceConversion: 'none' }).catch(() => createImageBitmap(b)))
+  ]).then(([buf, bmp]) => {
+    const h = new Uint16Array(buf), pos = new Float32Array(GW*GH*3), yawr = (TOUR.nodes[n].yaw || 0) * Math.PI/180;
+    for (let j = 0; j < GH; j++) { const lat = Math.PI/2 - j/(GH-1)*Math.PI, cl = Math.cos(lat), sl = Math.sin(lat), sj = Math.round(j*(DH-1)/(GH-1));
+      for (let i = 0; i < GW; i++) { const k = j*GW+i, lon = ((i*STEP+0.5)/(DW-1))*2*Math.PI - Math.PI - yawr, r = h2f[h[sj*DW + i*STEP]]/100;
+        pos[k*3] = cl*Math.sin(lon)*r; pos[k*3+1] = sl*r; pos[k*3+2] = -cl*Math.cos(lon)*r; } }
+    e.vao = gl.createVertexArray(); gl.bindVertexArray(e.vao);
+    e.vbo = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, e.vbo); gl.bufferData(gl.ARRAY_BUFFER, pos, gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0,3,gl.FLOAT,false,0,0);
+    gl.bindBuffer(gl.ARRAY_BUFFER, uvBuf); gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1,2,gl.FLOAT,false,0,0);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, idxBuf); gl.bindVertexArray(null);
+    e.tex = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, e.tex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, bmp); bmp.close && bmp.close();
+    gl.generateMipmap(gl.TEXTURE_2D);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    const an = gl.getExtension('EXT_texture_filter_anisotropic'); if (an) gl.texParameterf(gl.TEXTURE_2D, an.TEXTURE_MAX_ANISOTROPY_EXT, 8);
+    e.depth = h; e.ready = true; trim(); return e;
+  });
+  cache.set(n, e); return e.p;
+}
+function trim() {
+  const keep = new Set([cur, from, opening].concat(cur ? TOUR.nodes[cur].links : []));
+  const all = [...cache.entries()].filter(([k, e]) => e.ready && !keep.has(k)).sort((a, b) => a[1].used - b[1].used);
+  while (cache.size > MAXCACHE && all.length) { const [k, e] = all.shift(); gl.deleteBuffer(e.vbo); gl.deleteVertexArray(e.vao); gl.deleteTexture(e.tex); cache.delete(k); }
+}
+function preload(n) { let p = Promise.resolve(); for (const l of TOUR.nodes[n].links) p = p.then(() => load(l)).catch(() => {}); }
+
+// ---------- рух
+async function go(n, fly) {
+  if (n === cur || t < 1) return;
+  msg.textContent = cache.has(n) && cache.get(n).ready ? '' : 'Завантаження…';
+  opening = n;
+  try { let e = await load(n); if (!cache.has(n)) e = await load(n); } catch (e) { opening = null; msg.textContent = e.message; return; }
+  msg.textContent = '';
+  if (cur && Math.abs(TOUR.nodes[n].floor - TOUR.nodes[cur].floor) > 120) fly = false;   // інший поверх — затемнення, не політ
+  from = cur; cur = n; camFrom = cam.slice(); camTo = vpos(n);
+  const d = Math.hypot(camTo[0]-camFrom[0], camTo[1]-camFrom[1], camTo[2]-camFrom[2]);
+  dur = fly && from ? Math.min(2.0, Math.max(0.8, d / 2.4)) : 0.6; t = from ? 0 : 1; if (!from) cam = camTo.slice();
+  window.__fly = fly && !!from;
+  opening = null; uiUpdate(); preload(n); trim();
+}
+
+// ---------- матриці
+function persp(f, a, n, fa) { const q = 1/Math.tan(f/2); return [q/a,0,0,0, 0,q,0,0, 0,0,(fa+n)/(n-fa),-1, 0,0,2*fa*n/(n-fa),0]; }
+function mul(a, b) { const o = new Array(16).fill(0); for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) for (let k = 0; k < 4; k++) o[c*4+r] += a[k*4+r]*b[c*4+k]; return o; }
+function axes() { const cy = Math.cos(yaw), sy = Math.sin(yaw), cp = Math.cos(pitch), sp = Math.sin(pitch);
+  return { f: [sy*cp, sp, -cy*cp], r: [cy, 0, sy], u: [-sy*sp, cp, cy*sp] }; }
+function view(p) { const { f, r, u } = axes(), dot = (a, b) => a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
+  return [r[0],u[0],-f[0],0, r[1],u[1],-f[1],0, r[2],u[2],-f[2],0, -dot(r,p),-dot(u,p),dot(f,p),1]; }
+let MVP = null;
+
+function drawNode(n, alpha) {
+  const e = cache.get(n); if (!e || !e.ready) return;
+  gl.useProgram(P1); gl.uniformMatrix4fv(U1('mvp'), false, MVP); gl.uniform3fv(U1('off'), vpos(n)); gl.uniform1f(U1('alpha'), alpha);
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, e.tex); gl.uniform1i(U1('tex'), 0);
+  gl.bindVertexArray(e.vao); gl.drawElements(gl.TRIANGLES, idxCount, gl.UNSIGNED_INT, 0); gl.bindVertexArray(null);
+}
+// чи видно точку p з поточної точки (за її ж картою глибини), допуск — на похибку ґрунту під скосом
+function seen(p) {
+  const e = cache.get(cur); if (!e || !e.depth) return true;
+  const c = vpos(cur), x = p[0]-c[0], y = p[1]-c[1] + 0.05, z = p[2]-c[2], r = Math.hypot(x, y, z);
+  const lon = Math.atan2(x, -z) + (TOUR.nodes[cur].yaw || 0)*Math.PI/180, lat = Math.asin(y / r);
+  const i = Math.round(((lon/(2*Math.PI) + 0.5) % 1 + 1) % 1 * (DW-1)), j = Math.round((0.5 - lat/Math.PI) * (DH-1));
+  let m = 0; for (let dj = -2; dj <= 2; dj++) for (let di = -2; di <= 2; di++) {
+    const jj = Math.min(DH-1, Math.max(0, j+dj)), ii = ((i+di) % (DW-1) + (DW-1)) % (DW-1); m = Math.max(m, h2f[e.depth[jj*DW+ii]]/100); }
+  return m >= r - 0.35 - r*0.04;
+}
+const isBridge = (a, b) => (TOUR.bridges || []).some(([x, y]) => (x === a && y === b) || (x === b && y === a));
+function spots() {
+  if (!cur || t < 1) return [];
+  const c = vpos(cur);
+  return TOUR.nodes[cur].links.map(l => { const p = vfloor(l); const d = Math.hypot(p[0]-c[0], p[2]-c[2]);
+    const bridge = Math.abs(TOUR.nodes[l].floor - TOUR.nodes[cur].floor) > 120 || isBridge(cur, l);
+    return { n: l, p, r: Math.min(0.45, 0.16 + d*0.03), bridge, vis: bridge || seen(p) }; });
+}
+function drawSpots() {
+  gl.useProgram(P2); gl.uniformMatrix4fv(U2('mvp'), false, MVP); gl.bindVertexArray(disc.vao);
+  gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+  for (const s of spots()) {
+    gl.uniform3fv(U2('c'), s.p); gl.uniform1f(U2('r'), s.r);
+    const h = s.n === hover;
+    const a = h ? 1 : (s.vis ? .85 : .45);
+    gl.uniform4fv(U2('col'), s.bridge ? [1, .75, .3, a] : [1, 1, 1, a]);
+    gl.disable(gl.DEPTH_TEST);
+    gl.drawArrays(gl.TRIANGLE_FAN, 0, disc.n);
+  }
+  gl.bindVertexArray(null); gl.enable(gl.DEPTH_TEST);
+}
+const ease = x => x < .5 ? 2*x*x : 1 - Math.pow(-2*x+2, 2)/2;
+let last = performance.now();
+function frame(now) { render(now); requestAnimationFrame(frame); }
+function render(now) {
+  const dt = Math.min(0.05, (now - last)/1000); last = now;
+  if (t < 1) { t = Math.min(1, t + dt/dur); const k = window.__fly ? ease(t) : 1; for (let i = 0; i < 3; i++) cam[i] = camFrom[i] + (camTo[i]-camFrom[i])*k; if (t >= 1) { cam = camTo.slice(); from = null; } }
+  const r = Math.min(devicePixelRatio || 1, 2);
+  if (canvas.width !== Math.round(innerWidth*r) || canvas.height !== Math.round(innerHeight*r)) { canvas.width = Math.round(innerWidth*r); canvas.height = Math.round(innerHeight*r); }
+  gl.viewport(0, 0, canvas.width, canvas.height); gl.clearColor(0.05,0.05,0.05,1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  MVP = mul(persp(fov*Math.PI/180, canvas.width/canvas.height, 0.03, 600), view(cam));
+  gl.enable(gl.DEPTH_TEST); gl.disable(gl.BLEND);
+  if (from && t < 1 && !window.__fly) {
+    gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    drawNode(cur, Math.min(1, t * 1.6)); gl.disable(gl.BLEND);
+  } else if (from && t < 1) {
+    drawNode(from, 1);
+    gl.clear(gl.DEPTH_BUFFER_BIT);           // нова точка — поверх старої, але сама з правильним порядком граней
+    gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    drawNode(cur, Math.min(1, Math.max(0, (t - 0.15) / 0.7)));
+    gl.disable(gl.BLEND);
+  } else if (cur) drawNode(cur, 1);
+  drawSpots(); drawMap();
+}
+
+// ---------- клік по колу / підлозі
+function rayAt(x, y) {
+  const a = canvas.clientWidth / canvas.clientHeight, th = Math.tan(fov*Math.PI/360);
+  const nx = (x / canvas.clientWidth * 2 - 1) * th * a, ny = (1 - y / canvas.clientHeight * 2) * th, { f, r, u } = axes();
+  const d = [f[0]+r[0]*nx+u[0]*ny, f[1]+r[1]*nx+u[1]*ny, f[2]+r[2]*nx+u[2]*ny], l = Math.hypot(...d); return d.map(v => v/l);
+}
+function pick(x, y) {
+  if (!cur) return null; const d = rayAt(x, y); let best = null;
+  for (const s of spots()) {
+    if (d[1] >= -0.01 && !s.bridge) continue;
+    const tt = (s.p[1] - cam[1]) / d[1]; if (!(tt > 0)) continue;
+    const hx = cam[0] + d[0]*tt, hz = cam[2] + d[2]*tt, dd = Math.hypot(hx - s.p[0], hz - s.p[2]);
+    const lim = s.r * 1.6;
+    if (dd < lim && (!best || dd/lim < best.q)) best = { n: s.n, q: dd/lim };
+  }
+  if (!best && d[1] < -0.05) {     // клік по підлозі — найближча зв'язана точка в той бік
+    const fl = TOUR.nodes[cur].floor/100, tt = (fl - cam[1]) / d[1], hx = cam[0]+d[0]*tt, hz = cam[2]+d[2]*tt;
+    for (const s of spots()) { if (s.bridge) continue; const dd = Math.hypot(hx - s.p[0], hz - s.p[2]); if (dd < 1.4 && (!best || dd < best.q)) best = { n: s.n, q: dd }; }
+  }
+  return best && best.n;
+}
+let drag = false, moved = 0, lx = 0, ly = 0; const touches = new Map(); let pinch0 = 0, fov0 = 0;
+canvas.addEventListener('pointerdown', e => { touches.set(e.pointerId, [e.clientX, e.clientY]); canvas.setPointerCapture(e.pointerId);
+  if (touches.size === 2) { const [a, b] = [...touches.values()]; pinch0 = Math.hypot(a[0]-b[0], a[1]-b[1]); fov0 = fov; drag = false; moved = 99; return; }
+  drag = true; moved = 0; lx = e.clientX; ly = e.clientY; });
+const up = e => { const was = touches.size; touches.delete(e.pointerId); if (was === 2) { drag = false; return; }
+  if (drag && moved < 8 && e.type === 'pointerup') { const n = pick(e.clientX, e.clientY); if (n) go(n, true); } drag = false; };
+canvas.addEventListener('pointerup', up); canvas.addEventListener('pointercancel', up);
+canvas.addEventListener('pointermove', e => {
+  if (touches.has(e.pointerId)) touches.set(e.pointerId, [e.clientX, e.clientY]);
+  if (touches.size === 2) { const [a, b] = [...touches.values()]; const d = Math.hypot(a[0]-b[0], a[1]-b[1]); if (pinch0) fov = Math.max(30, Math.min(110, fov0 * pinch0 / d)); return; }
+  if (drag) { const k = (fov*Math.PI/180) / canvas.clientHeight, dx = e.clientX - lx, dy = e.clientY - ly; moved += Math.abs(dx) + Math.abs(dy);
+    yaw -= dx*k; pitch = Math.max(-1.5, Math.min(1.5, pitch + dy*k)); lx = e.clientX; ly = e.clientY; }
+  else { hover = pick(e.clientX, e.clientY); canvas.classList.toggle('go', !!hover); }
+});
+canvas.addEventListener('wheel', e => { e.preventDefault(); fov = Math.max(30, Math.min(110, fov*Math.exp(e.deltaY*0.001))); }, { passive: false });
+
+// ---------- меню й мапа
+const groupOf = n => /Ext/.test(n) ? 'Двір' : (TOUR.nodes[n].floor > 50 ? '2 поверх' : '1 поверх');
+const label = n => n.replace(/^360_+/, '').replace(/_/g, ' ');
+function uiUpdate() {
+  document.getElementById('where').textContent = label(cur) + ' · ' + groupOf(cur);
+  document.querySelectorAll('#menu .i').forEach(el => el.classList.toggle('cur', el.dataset.n === cur));
+  history.replaceState(null, '', '#' + cur);
+}
+function buildMenu() {
+  const m = document.getElementById('menu'); const groups = {};
+  NAMES.forEach(n => (groups[groupOf(n)] = groups[groupOf(n)] || []).push(n));
+  for (const g of ['Двір', '1 поверх', '2 поверх']) { if (!groups[g]) continue;
+    const h = document.createElement('h4'); h.textContent = g; m.appendChild(h);
+    groups[g].sort((a, b) => a.localeCompare(b, 'uk', { numeric: true })).forEach(n => { const d = document.createElement('div'); d.className = 'i'; d.dataset.n = n; d.textContent = label(n);
+      d.onclick = () => go(n, TOUR.nodes[cur].links.includes(n)); m.appendChild(d); }); }
+  document.getElementById('mbtn').onclick = () => m.style.display = m.style.display === 'block' ? 'none' : 'block';
+  m.addEventListener('click', e => { if (MOBILE && e.target.classList.contains('i')) m.style.display = 'none'; });
+}
+const map = document.getElementById('map'), mc = map.getContext('2d');
+let mapPts = [];
+function drawMap() {
+  if (!cur) return; const g = groupOf(cur); const ns = NAMES.filter(n => groupOf(n) === g || (g === 'Двір' ? false : groupOf(n) === 'Двір' && false));
+  const pts = ns.map(n => ({ n, x: TOUR.nodes[n].pos[1], y: -TOUR.nodes[n].pos[0] }));
+  let x0 = Math.min(...pts.map(p => p.x)), x1 = Math.max(...pts.map(p => p.x)), y0 = Math.min(...pts.map(p => p.y)), y1 = Math.max(...pts.map(p => p.y));
+  const s = 220 / Math.max(x1 - x0, y1 - y0, 300), ox = 130 - (x0 + x1)/2*s, oy = 130 - (y0 + y1)/2*s;
+  mc.clearRect(0, 0, 260, 260); mc.font = '11px system-ui'; mc.fillStyle = '#aaa'; mc.fillText(g, 8, 16);
+  mapPts = pts.map(p => ({ n: p.n, x: p.x*s + ox, y: p.y*s + oy }));
+  mc.strokeStyle = 'rgba(255,255,255,.25)';
+  for (const p of mapPts) for (const l of TOUR.nodes[p.n].links) { const q = mapPts.find(z => z.n === l); if (q) { mc.beginPath(); mc.moveTo(p.x, p.y); mc.lineTo(q.x, q.y); mc.stroke(); } }
+  for (const p of mapPts) { mc.beginPath(); mc.arc(p.x, p.y, p.n === cur ? 6 : 4, 0, 7); mc.fillStyle = p.n === cur ? '#4af' : (p.n === hover ? '#fff' : '#ccc'); mc.fill(); }
+  // напрям погляду
+  const c = mapPts.find(p => p.n === cur); if (c) { mc.strokeStyle = '#4af'; mc.lineWidth = 2; mc.beginPath(); mc.moveTo(c.x, c.y);
+    mc.lineTo(c.x + Math.sin(yaw)*18, c.y - Math.cos(yaw)*18); mc.stroke(); mc.lineWidth = 1; }
+}
+map.addEventListener('click', e => { const r = map.getBoundingClientRect(), x = (e.clientX - r.left) * 260 / r.width, y = (e.clientY - r.top) * 260 / r.height;
+  let b = null; for (const p of mapPts) { const d = Math.hypot(p.x - x, p.y - y); if (d < 12 && (!b || d < b.d)) b = { n: p.n, d }; }
+  if (b) go(b.n, TOUR.nodes[cur].links.includes(b.n)); });
+
+window.__tour = { step: ms => render(last + ms), go: (n, f) => go(n, f), set: (y, p, f) => { yaw = y*Math.PI/180; pitch = p*Math.PI/180; if (f) fov = f; }, state: () => ({ cur, t, cam, cache: [...cache.keys()], mobile: MOBILE, grid: [GW, GH] }) };
+
+fetch('tour.json').then(r => r.json()).then(j => {
+  TOUR = j; [DW, DH] = j.depthSize; NAMES = Object.keys(j.nodes); buildShared(); buildMenu();
+  const start = decodeURIComponent(location.hash.slice(1)) in j.nodes ? decodeURIComponent(location.hash.slice(1)) : j.start;
+  const l0 = j.nodes[start].links[0];
+  if (l0 && !location.hash) { const a = vpos(start), b = vpos(l0); yaw = Math.atan2(b[0] - a[0], -(b[2] - a[2])); }
+  go(start, false).then(() => requestAnimationFrame(frame));
+}).catch(e => msg.textContent = 'Тур: ' + e.message);
+</script>
+</body>
+</html>
