@@ -326,7 +326,7 @@ function drawNode(n, alpha) {
   gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, e.hdTex || e.tex); gl.uniform1i(U1('tex'), 0);
   if (window.__nocut) { gl.bindVertexArray(e.vao); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, idxBuf); gl.drawElements(gl.TRIANGLES, idxCount, gl.UNSIGNED_INT, 0);
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, e.ibo); gl.bindVertexArray(null); return; }
-  gl.depthMask(false); gl.bindVertexArray(e.svao); gl.drawElements(gl.TRIANGLES, shCount, gl.UNSIGNED_INT, 0); gl.depthMask(true);
+  if (alpha >= 0.999) { gl.depthMask(false); gl.bindVertexArray(e.svao); gl.drawElements(gl.TRIANGLES, shCount, gl.UNSIGNED_INT, 0); gl.depthMask(true); }   // у польоті — без плаского шару
   gl.bindVertexArray(e.vao); gl.drawElements(gl.TRIANGLES, e.n, gl.UNSIGNED_INT, 0); gl.bindVertexArray(null);
 }
 // чи видно точку p з поточної точки (за її ж картою глибини), допуск — на похибку ґрунту під скосом
