@@ -138,8 +138,6 @@ const MAXCACHE = MOBILE ? 4 : 8;
 let opening = null;               // точка, яку саме відкриваємо — її не викидати з кешу
 let cur = null, from = null, t = 1, dur = 1, camFrom = [0,0,0], camTo = [0,0,0], cam = [0,0,0];
 let yaw = 0, pitch = -0.08, fov = 85, hover = null;
-let step = [0, 0, 0]; const keys = new Set(); const MAXSTEP = 0.3;
-const eyePos = () => [cam[0] + step[0], cam[1] + step[1], cam[2] + step[2]];
 
 // ---------- шейдери
 function prog(vs, fs) {
@@ -154,13 +152,25 @@ void main(){ vuv = uv; gl_Position = mvp * vec4(pos + off, 1.0); }`,
 `#version 300 es
 precision highp float; in vec2 vuv; uniform sampler2D tex; uniform float alpha; out vec4 o;
 void main(){ o = vec4(texture(tex, vuv).rgb, alpha); }`);
+// стоячи: колір за напрямком погляду з центру панорами — кадр рівний, як сам рендер (без зубців по трикутниках сітки)
+const PX = prog(`#version 300 es
+layout(location=0) in vec3 pos; layout(location=1) in vec2 uv; uniform mat4 mvp; uniform vec3 off; out vec3 vp;
+void main(){ vp = pos; gl_Position = mvp * vec4(pos + off, 1.0); }`,
+`#version 300 es
+precision highp float; in vec3 vp; uniform sampler2D tex; uniform float alpha, yaw; out vec4 o;
+void main(){
+  vec3 d = normalize(vp); const float PI = 3.14159265358979;
+  vec2 uv = vec2((atan(d.x, -d.z) + yaw) / (2.0*PI) + 0.5, 0.5 - asin(clamp(d.y, -1.0, 1.0)) / PI);
+  vec2 u2 = vec2(fract(uv.x + 0.5) - 0.5, uv.y), dx = dFdx(uv), dy = dFdy(uv), dx2 = dFdx(u2), dy2 = dFdy(u2);
+  if (abs(dx2.x) + abs(dy2.x) < abs(dx.x) + abs(dy.x)) { dx = dx2; dy = dy2; }
+  o = vec4(textureGrad(tex, uv, dx, dy).rgb, alpha); }`);
 const P2 = prog(`#version 300 es
 layout(location=0) in vec3 pos; uniform mat4 mvp; uniform vec3 c; uniform float r; out float rr;
 void main(){ rr = length(pos.xz); gl_Position = mvp * vec4(c + vec3(pos.x*r, 0.0, pos.z*r), 1.0); }`,
 `#version 300 es
 precision highp float; in float rr; uniform vec4 col; out vec4 o;
 void main(){ float a = smoothstep(0.62,0.70,rr) * (1.0 - smoothstep(0.92,1.0,rr)) + 0.18*(1.0-smoothstep(0.0,0.62,rr)); o = vec4(col.rgb, col.a*a); }`);
-const U1 = n => gl.getUniformLocation(P1, n), U2 = n => gl.getUniformLocation(P2, n);
+const U1 = n => gl.getUniformLocation(P1, n), UX = n => gl.getUniformLocation(PX, n), U2 = n => gl.getUniformLocation(P2, n);
 
 // диск для кола на підлозі
 const disc = (() => { const v = [0,0,0]; const N = 48; for (let i = 0; i <= N; i++) { const a = i/N*Math.PI*2; v.push(Math.cos(a),0,Math.sin(a)); }
@@ -252,7 +262,7 @@ async function go(n, fly) {
   try { let e = await load(n); if (!cache.has(n)) e = await load(n); } catch (e) { opening = null; showFor = null; toast.textContent = 'Could not load this view'; toast.style.opacity = 1; return; }
   progress(n, 1); showFor = null; msg.classList.add('gone');
   if (cur && Math.abs(TOUR.nodes[n].floor - TOUR.nodes[cur].floor) > 120) fly = false;   // інший поверх — затемнення, не політ
-  from = cur; cur = n; camFrom = eyePos(); step = [0, 0, 0]; camTo = vpos(n);
+  from = cur; cur = n; camFrom = cam.slice(); camTo = vpos(n);
   const d = Math.hypot(camTo[0]-camFrom[0], camTo[1]-camFrom[1], camTo[2]-camFrom[2]);
   dur = fly && from ? Math.min(2.0, Math.max(0.8, d / 2.4)) : 0.6; t = from ? 0 : 1; if (!from) cam = camTo.slice();
   window.__fly = fly && !!from;
@@ -260,29 +270,6 @@ async function go(n, fly) {
 }
 
 // ---------- матриці
-// відстань до поверхні з поточної точки в горизонтальному напрямку (карта глибини, на рівні очей ±15°)
-function wallDist(dx, dz) {
-  const e = cache.get(cur); if (!e || !e.depth) return 0;
-  const lon = Math.atan2(dx, -dz) + (TOUR.nodes[cur].yaw || 0)*Math.PI/180; let m = 1e9;
-  const i0 = Math.round(((lon/(2*Math.PI) + 0.5) % 1 + 1) % 1 * (DW-1));
-  for (let la = -15; la <= 15; la += 5) { const j = Math.round((0.5 - la/180) * (DH-1));
-    for (let di = -3; di <= 3; di++) { const ii = ((i0+di) % (DW-1) + (DW-1)) % (DW-1); m = Math.min(m, h2f[e.depth[j*DW+ii]]/100 * Math.cos(la*Math.PI/180)); } }
-  return m;
-}
-function stepTick(dt) {
-  if (!cur || t < 1 || !keys.size) return;
-  const fw = (keys.has('KeyW') || keys.has('ArrowUp') ? 1 : 0) - (keys.has('KeyS') || keys.has('ArrowDown') ? 1 : 0);
-  const rt = (keys.has('KeyD') || keys.has('ArrowRight') ? 1 : 0) - (keys.has('KeyA') || keys.has('ArrowLeft') ? 1 : 0);
-  if (!fw && !rt) return;
-  const sy = Math.sin(yaw), cy = Math.cos(yaw), l = Math.hypot(fw, rt), v = 0.8 * dt / l;
-  let x = step[0] + (sy*fw + cy*rt) * v, z = step[2] + (-cy*fw + sy*rt) * v, L = Math.hypot(x, z);
-  if (L > 1e-4) { const lim = Math.max(0, Math.min(MAXSTEP, wallDist(x / L, z / L) - 0.35)); if (L > lim) { x *= lim / L; z *= lim / L; } }
-  step = [x, 0, z];
-}
-window.addEventListener('keydown', e => {
-  if (/^(Key[WASD]|Arrow(Up|Down|Left|Right))$/.test(e.code)) { keys.add(e.code); hideHint(); e.preventDefault(); } });
-window.addEventListener('keyup', e => keys.delete(e.code));
-window.addEventListener('blur', () => keys.clear());
 function persp(f, a, n, fa) { const q = 1/Math.tan(f/2); return [q/a,0,0,0, 0,q,0,0, 0,0,(fa+n)/(n-fa),-1, 0,0,2*fa*n/(n-fa),0]; }
 function mul(a, b) { const o = new Array(16).fill(0); for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) for (let k = 0; k < 4; k++) o[c*4+r] += a[k*4+r]*b[c*4+k]; return o; }
 function axes() { const cy = Math.cos(yaw), sy = Math.sin(yaw), cp = Math.cos(pitch), sp = Math.sin(pitch);
@@ -291,10 +278,16 @@ function view(p) { const { f, r, u } = axes(), dot = (a, b) => a[0]*b[0]+a[1]*b[
   return [r[0],u[0],-f[0],0, r[1],u[1],-f[1],0, r[2],u[2],-f[2],0, -dot(r,p),-dot(u,p),dot(f,p),1]; }
 let MVP = null;
 
-function drawNode(n, alpha) {
+function drawNode(n, alpha, exact) {
   const e = cache.get(n); if (!e || !e.ready) return;
-  gl.useProgram(P1); gl.uniformMatrix4fv(U1('mvp'), false, MVP); gl.uniform3fv(U1('off'), vpos(n)); gl.uniform1f(U1('alpha'), alpha);
-  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, e.hdTex || e.tex); gl.uniform1i(U1('tex'), 0);
+  if (exact && !window.__oldRest) {
+    gl.useProgram(PX); gl.uniformMatrix4fv(UX('mvp'), false, MVP); gl.uniform3fv(UX('off'), vpos(n)); gl.uniform1f(UX('alpha'), alpha);
+    gl.uniform1f(UX('yaw'), (TOUR.nodes[n].yaw || 0)*Math.PI/180);
+    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, e.hdTex || e.tex); gl.uniform1i(UX('tex'), 0);
+  } else {
+    gl.useProgram(P1); gl.uniformMatrix4fv(U1('mvp'), false, MVP); gl.uniform3fv(U1('off'), vpos(n)); gl.uniform1f(U1('alpha'), alpha);
+    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, e.hdTex || e.tex); gl.uniform1i(U1('tex'), 0);
+  }
   gl.bindVertexArray(e.vao); gl.drawElements(gl.TRIANGLES, idxCount, gl.UNSIGNED_INT, 0); gl.bindVertexArray(null);
 }
 // чи видно точку p з поточної точки (за її ж картою глибини), допуск — на похибку ґрунту під скосом
@@ -338,19 +331,18 @@ function render(now) {
   const cw = Math.round(canvas.clientWidth*r), ch = Math.round(canvas.clientHeight*r);
   if (canvas.width !== cw || canvas.height !== ch) { canvas.width = cw; canvas.height = ch; }
   gl.viewport(0, 0, canvas.width, canvas.height); gl.clearColor(0.05,0.05,0.05,1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-  stepTick(dt);
-  MVP = mul(persp(fov*Math.PI/180, canvas.width/canvas.height, 0.03, 600), view(eyePos()));
+  MVP = mul(persp(fov*Math.PI/180, canvas.width/canvas.height, 0.03, 600), view(cam));
   gl.enable(gl.DEPTH_TEST); gl.disable(gl.BLEND);
   if (from && t < 1 && !window.__fly) {
     gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-    drawNode(cur, Math.min(1, t * 1.6)); gl.disable(gl.BLEND);
+    drawNode(cur, Math.min(1, t * 1.6), true); gl.disable(gl.BLEND);
   } else if (from && t < 1) {
     drawNode(from, 1);
     gl.clear(gl.DEPTH_BUFFER_BIT);           // нова точка — поверх старої, але сама з правильним порядком граней
     gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
     drawNode(cur, Math.min(1, Math.max(0, (t - 0.15) / 0.7)));
     gl.disable(gl.BLEND);
-  } else if (cur) drawNode(cur, 1);
+  } else if (cur) drawNode(cur, 1, true);
   drawSpots(); if (!map.classList.contains('off')) drawMap();
 }
 
@@ -361,7 +353,7 @@ function rayAt(x, y) {
   const d = [f[0]+r[0]*nx+u[0]*ny, f[1]+r[1]*nx+u[1]*ny, f[2]+r[2]*nx+u[2]*ny], l = Math.hypot(...d); return d.map(v => v/l);
 }
 function pick(x, y) {
-  if (!cur) return null; const d = rayAt(x, y), cam = eyePos(); let best = null;
+  if (!cur) return null; const d = rayAt(x, y); let best = null;
   for (const s of spots()) {
     if (d[1] >= -0.01 && !s.bridge) continue;
     const tt = (s.p[1] - cam[1]) / d[1]; if (!(tt > 0)) continue;
@@ -424,7 +416,7 @@ function buildStrip() {
   const bf = document.getElementById('bfs');
   if (!document.documentElement.requestFullscreen) bf.style.display = 'none';
   bf.onclick = () => document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen().catch(() => {});
-  document.getElementById('hint').textContent = MOBILE ? 'Swipe to look around · tap a circle to move' : 'Drag to look · click a circle to move · WASD to step';
+  document.getElementById('hint').textContent = MOBILE ? 'Swipe to look around · tap a circle to move' : 'Drag to look around · click a circle to move';
   document.getElementById('fup').onclick = () => { const n = floorTarget(1); if (n) go(n, false); };
   document.getElementById('fdn').onclick = () => { const n = floorTarget(-1); if (n) go(n, false); };
   setTimeout(hideHint, 7000);
@@ -462,7 +454,7 @@ map.addEventListener('click', e => { const r = map.getBoundingClientRect(), x = 
   let b = null; for (const p of mapPts) { const d = Math.hypot(p.x - x, p.y - y); if (d < 26 && (!b || d < b.d)) b = { n: p.n, d }; }
   if (b) go(b.n, TOUR.nodes[cur].links.includes(b.n)); });
 
-window.__tour = { step: ms => render(last + ms), go: (n, f) => go(n, f), set: (y, p, f) => { yaw = y*Math.PI/180; pitch = p*Math.PI/180; if (f) fov = f; }, floors: () => Object.fromEntries(NAMES.map(n => { const c0 = cur; cur = n; const r = [floorTarget(1), floorTarget(-1)]; cur = c0; return [n, r]; })), keys, stepNow: () => step,
+window.__tour = { step: ms => render(last + ms), go: (n, f) => go(n, f), set: (y, p, f) => { yaw = y*Math.PI/180; pitch = p*Math.PI/180; if (f) fov = f; }, floors: () => Object.fromEntries(NAMES.map(n => { const c0 = cur; cur = n; const r = [floorTarget(1), floorTarget(-1)]; cur = c0; return [n, r]; })),
   state: () => ({ cur, t, cam, hdW: window.__hdW || 0, hd: [...cache.entries()].filter(([k, e]) => e.hdTex).map(([k]) => k), cache: [...cache.keys()], mobile: MOBILE, grid: [GW, GH] }) };
 
 fetch('tour.json').then(r => r.json()).then(j => {
